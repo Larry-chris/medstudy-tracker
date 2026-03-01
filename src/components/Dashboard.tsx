@@ -11,7 +11,9 @@ import { supabase } from '../lib/supabase';
 import type { Chapter } from '../types';
 import { STATUS_STEPS, type Status } from '../types';
 
-// Fonction pour calculer l'avancement (0% à 100%)
+// --- FONCTIONS UTILITAIRES ---
+
+// 1. Calcul du pourcentage (0-100)
 function calculateProgress(chapters: Chapter[]) {
     if (chapters.length === 0) return 0;
     const weights: Record<Status, number> = {
@@ -22,6 +24,49 @@ function calculateProgress(chapters: Chapter[]) {
     return Math.round((totalWeight / maxWeight) * 100);
 }
 
+// 2. Composant Cercle de Progression (SVG)
+function CircularProgress({ percentage, size = 60, strokeWidth = 5 }: { percentage: number, size?: number, strokeWidth?: number }) {
+    const radius = (size - strokeWidth) / 2;
+    const circumference = radius * 2 * Math.PI;
+    const offset = circumference - (percentage / 100) * circumference;
+
+    return (
+        <div className="relative flex items-center justify-center" style={{ width: size, height: size }}>
+            {/* Cercle de fond */}
+            <svg className="transform -rotate-90 w-full h-full">
+                <circle
+                    cx={size / 2}
+                    cy={size / 2}
+                    r={radius}
+                    stroke="currentColor"
+                    strokeWidth={strokeWidth}
+                    fill="transparent"
+                    className="text-slate-200 dark:text-slate-700"
+                />
+                {/* Cercle de progression */}
+                <circle
+                    cx={size / 2}
+                    cy={size / 2}
+                    r={radius}
+                    stroke="currentColor"
+                    strokeWidth={strokeWidth}
+                    fill="transparent"
+                    strokeDasharray={circumference}
+                    strokeDashoffset={offset}
+                    strokeLinecap="round"
+                    className="text-emerald-500 transition-all duration-1000 ease-out"
+                />
+            </svg>
+            {/* Texte au milieu */}
+            <div className="absolute text-xs font-bold text-slate-700 dark:text-slate-200">
+                {percentage}%
+            </div>
+        </div>
+    );
+}
+
+// --- COMPOSANT PRINCIPAL ---
+
 export default function Dashboard() {
     const { data, addUE, deleteUE, addSubject, deleteSubject, addChapter, updateChapterStatus, deleteChapter } = useStore();
     const { isDark, toggleTheme } = useTheme();
@@ -29,21 +74,19 @@ export default function Dashboard() {
     const [selectedUEId, setSelectedUEId] = useState<string | null>(null);
     const [selectedSubjectId, setSelectedSubjectId] = useState<string | null>(null);
 
+    // États des formulaires
     const [isAddingUE, setIsAddingUE] = useState(false);
     const [newUEName, setNewUEName] = useState('');
-
     const [isAddingSubject, setIsAddingSubject] = useState(false);
     const [newSubjectName, setNewSubjectName] = useState('');
-
     const [isAddingChapter, setIsAddingChapter] = useState(false);
     const [newChapterName, setNewChapterName] = useState('');
-
-    // État pour le filtre de révision
     const [statusFilter, setStatusFilter] = useState<Status | 'Tous'>('Tous');
 
     const selectedUE = data.ues.find((u) => u.id === selectedUEId);
     const selectedSubject = data.subjects.find((s) => s.id === selectedSubjectId);
 
+    // Gestionnaires d'ajout
     const handleAddUE = (e: React.FormEvent) => {
         e.preventDefault();
         if (newUEName.trim()) {
@@ -71,16 +114,13 @@ export default function Dashboard() {
         }
     };
 
-    // Déconnexion Supabase
     const handleLogout = async () => {
         await supabase.auth.signOut();
     };
 
-    // Pour gérer la compatibilité entre LocalStorage (ueId) et Supabase (ue_id)
+    // Filtrage des données
     const currentSubjects = data.subjects.filter((s) => (s.ueId || (s as any).ue_id) === selectedUEId);
     const currentChapters = data.chapters.filter((c) => (c.subjectId || (c as any).subject_id) === selectedSubjectId);
-
-    // Appliquer le filtre sur les chapitres
     const filteredChapters = currentChapters.filter(c => statusFilter === 'Tous' || c.status === statusFilter);
 
     // Stats globales
@@ -92,28 +132,19 @@ export default function Dashboard() {
             {/* Header */}
             <header className="bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 sticky top-0 z-20 shadow-sm md:shadow-none transition-colors duration-200">
                 <div className="max-w-5xl mx-auto px-4 h-16 flex items-center justify-between">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2" onClick={() => { setSelectedUEId(null); setSelectedSubjectId(null); }}>
                         <GraduationCap className="text-emerald-600 dark:text-emerald-500" size={28} />
-                        <h1 className="text-xl font-bold tracking-tight">MedStudy Tracker</h1>
+                        <h1 className="text-xl font-bold tracking-tight">MedStudy</h1>
                     </div>
 
                     <div className="flex items-center gap-2 md:gap-4">
-                        <div className="hidden sm:flex flex-col items-end mr-2">
-                            <span className="text-xs text-slate-500 dark:text-slate-400">
-                                {data.ues.length} UE • {data.chapters.length} Chapitres
-                            </span>
-                            <div className="flex items-center gap-2 text-xs font-medium text-emerald-600 dark:text-emerald-400">
-                                <span>Avancement global : {totalProgress}%</span>
-                            </div>
-                        </div>
-
                         {/* Bouton Dark Mode */}
-                        <button onClick={toggleTheme} className="p-2 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors" title={isDark ? "Mode clair" : "Mode sombre"}>
+                        <button onClick={toggleTheme} className="p-2 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors">
                             {isDark ? <Sun size={20} /> : <Moon size={20} />}
                         </button>
 
                         {/* Bouton Déconnexion */}
-                        <button onClick={handleLogout} className="p-2 rounded-lg bg-red-50 dark:bg-red-900/20 text-red-600 dark:text-red-400 hover:bg-red-100 dark:hover:bg-red-900/40 transition-colors" title="Se déconnecter">
+                        <button onClick={handleLogout} className="p-2 rounded-lg bg-red-50 dark:bg-red-900/20 text-red-600 dark:text-red-400 hover:bg-red-100 dark:hover:bg-red-900/40 transition-colors">
                             <LogOut size={20} />
                         </button>
                     </div>
@@ -124,6 +155,24 @@ export default function Dashboard() {
 
                 {/* Colonne Gauche : Navigation */}
                 <div className={`md:col-span-4 space-y-6 ${selectedSubjectId ? 'hidden md:block' : 'block'}`}>
+
+                    {/* NOUVEAU : Carte Résumé Global (Visible sur mobile) */}
+                    {!selectedUEId && (
+                        <div className="bg-white dark:bg-slate-900 rounded-2xl p-5 shadow-sm border border-slate-100 dark:border-slate-800 flex items-center justify-between mb-6">
+                            <div>
+                                <h2 className="text-lg font-bold text-slate-800 dark:text-white mb-1">Ma Progression</h2>
+                                <div className="text-sm text-slate-500 dark:text-slate-400 flex flex-col gap-1">
+                                    <span>📚 {data.ues.length} UEs</span>
+                                    <span>📖 {data.subjects.length} Matières</span>
+                                    <span>📝 {data.chapters.length} Chapitres</span>
+                                </div>
+                            </div>
+                            <div className="flex flex-col items-center gap-2">
+                                <CircularProgress percentage={totalProgress} size={70} strokeWidth={6} />
+                                <span className="text-[10px] font-medium text-slate-400 uppercase tracking-wide">Global</span>
+                            </div>
+                        </div>
+                    )}
 
                     {/* Section UE */}
                     <div className={`bg-white dark:bg-slate-900 rounded-2xl shadow-sm border border-slate-100 dark:border-slate-800 overflow-hidden ${selectedUEId ? 'hidden md:block' : 'block'}`}>
