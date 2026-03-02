@@ -1,12 +1,24 @@
 import { useState, useEffect } from 'react';
 import { supabase } from '../lib/supabase';
-import { type AppData, type Subject, type Chapter, type Status } from '../types';
+import { type AppData, type Subject, type Chapter, type Status } from '../types'; // J'ai retiré 'UE' ici
+
+const CACHE_KEY = 'medstudy_offline_cache';
 
 export function useStore() {
-    const [data, setData] = useState<AppData>({ ues: [], subjects: [], chapters: [] });
+    // 1. On charge IMMÉDIATEMENT le cache local si disponible
+    const [data, setData] = useState<AppData>(() => {
+        const cached = localStorage.getItem(CACHE_KEY);
+        return cached ? JSON.parse(cached) : { ues: [], subjects: [], chapters: [] };
+    });
+
     const [loading, setLoading] = useState(true);
 
-    // Charger les données depuis Supabase au démarrage
+    // 2. On sauvegarde dans le cache à chaque changement
+    useEffect(() => {
+        localStorage.setItem(CACHE_KEY, JSON.stringify(data));
+    }, [data]);
+
+    // 3. Au démarrage, on essaie quand même de récupérer les dernières données en ligne
     useEffect(() => {
         fetchData();
     }, []);
@@ -14,7 +26,10 @@ export function useStore() {
     async function fetchData() {
         try {
             const { data: { user } } = await supabase.auth.getUser();
-            if (!user) return;
+            if (!user) {
+                setLoading(false);
+                return;
+            }
 
             const [uesRes, subRes, chapRes] = await Promise.all([
                 supabase.from('ues').select('*'),
@@ -22,9 +37,11 @@ export function useStore() {
                 supabase.from('chapters').select('*'),
             ]);
 
-            if (uesRes.error) throw uesRes.error;
-            if (subRes.error) throw subRes.error;
-            if (chapRes.error) throw chapRes.error;
+            if (uesRes.error || subRes.error || chapRes.error) {
+                console.log("Mode hors-ligne : utilisation des données en cache");
+                setLoading(false);
+                return;
+            }
 
             setData({
                 ues: uesRes.data || [],
@@ -32,32 +49,32 @@ export function useStore() {
                 chapters: chapRes.data || [],
             });
         } catch (error) {
-            console.error('Erreur chargement:', error);
+            console.log("Erreur de connexion, cache conservé.");
         } finally {
             setLoading(false);
         }
     }
 
-    // Ajout d'une UE
+    // --- ACTIONS ---
+
     const addUE = async (name: string, color: string) => {
         const { data: { user } } = await supabase.auth.getUser();
         if (!user) return;
 
         const newUE = { id: crypto.randomUUID(), name, color, user_id: user.id };
 
-        // Mise à jour immédiate (optimiste)
+        // Mise à jour optimiste
         setData((prev) => ({ ...prev, ues: [...prev.ues, newUE] }));
 
-        // Sauvegarde en base
         const { error } = await supabase.from('ues').insert(newUE);
         if (error) {
-            console.error(error);
-            alert("Erreur lors de la sauvegarde !");
-            fetchData(); // On recharge en cas d'erreur
+            alert("Attention : Tu sembles hors-ligne. Modification non sauvegardée sur le serveur.");
+            fetchData();
         }
     };
 
     const deleteUE = async (id: string) => {
+        const previousData = data;
         setData((prev) => ({
             ...prev,
             ues: prev.ues.filter((ue) => ue.id !== id),
@@ -67,33 +84,45 @@ export function useStore() {
                 return subject && subject.ueId !== id;
             }),
         }));
-        await supabase.from('ues').delete().eq('id', id);
+
+        const { error } = await supabase.from('ues').delete().eq('id', id);
+        if (error) {
+            alert("Pas de connexion : Suppression impossible.");
+            setData(previousData);
+        }
     };
 
-    // Ajout d'une Matière
     const addSubject = async (name: string, ueId: string) => {
         const { data: { user } } = await supabase.auth.getUser();
         if (!user) return;
 
         const newSubject = { id: crypto.randomUUID(), name, ue_id: ueId, user_id: user.id };
-
-        // Note: on adapte le nom de la colonne pour le frontend (ueId vs ue_id)
         const subjectForState: Subject = { id: newSubject.id, name, ueId };
 
         setData((prev) => ({ ...prev, subjects: [...prev.subjects, subjectForState] }));
-        await supabase.from('subjects').insert(newSubject);
+
+        const { error } = await supabase.from('subjects').insert(newSubject);
+        if (error) {
+            alert("Mode hors-ligne : Impossible d'ajouter une matière.");
+            fetchData();
+        }
     };
 
     const deleteSubject = async (id: string) => {
+        const previousData = data;
         setData((prev) => ({
             ...prev,
             subjects: prev.subjects.filter((s) => s.id !== id),
             chapters: prev.chapters.filter((c) => c.subjectId !== id),
         }));
-        await supabase.from('subjects').delete().eq('id', id);
+
+        const { error } = await supabase.from('subjects').delete().eq('id', id);
+        if (error) {
+            alert("Mode hors-ligne : Impossible de supprimer.");
+            setData(previousData);
+        }
     };
 
-    // Ajout d'un Chapitre
     const addChapter = async (name: string, subjectId: string) => {
         const { data: { user } } = await supabase.auth.getUser();
         if (!user) return;
@@ -116,7 +145,12 @@ export function useStore() {
         };
 
         setData((prev) => ({ ...prev, chapters: [...prev.chapters, chapterForState] }));
-        await supabase.from('chapters').insert(newChapter);
+
+        const { error } = await supabase.from('chapters').insert(newChapter);
+        if (error) {
+            alert("Mode hors-ligne : Impossible d'ajouter un chapitre.");
+            fetchData();
+        }
     };
 
     const updateChapterStatus = async (id: string, status: Status) => {
@@ -124,15 +158,25 @@ export function useStore() {
             ...prev,
             chapters: prev.chapters.map((c) => c.id === id ? { ...c, status } : c),
         }));
-        await supabase.from('chapters').update({ status }).eq('id', id);
+
+        const { error } = await supabase.from('chapters').update({ status }).eq('id', id);
+        if (error) {
+            console.error("Erreur sauvegarde statut (hors-ligne)");
+        }
     };
 
     const deleteChapter = async (id: string) => {
+        const previousData = data;
         setData((prev) => ({
             ...prev,
             chapters: prev.chapters.filter((c) => c.id !== id),
         }));
-        await supabase.from('chapters').delete().eq('id', id);
+
+        const { error } = await supabase.from('chapters').delete().eq('id', id);
+        if (error) {
+            alert("Mode hors-ligne : Impossible de supprimer.");
+            setData(previousData);
+        }
     };
 
     return {
