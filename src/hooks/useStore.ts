@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { supabase } from '../lib/supabase';
-import { type AppData, type Subject, type Chapter, type Status } from '../types';
+import { type AppData, type Chapter, type Status } from '../types';
 import { useNetwork } from './useNetwork';
 
 const CACHE_KEY = 'medstudy_offline_cache';
@@ -13,103 +13,128 @@ interface QueueItem {
     timestamp: number;
 }
 
+// Ordre de priorité pour la synchronisation (Parents avant Enfants)
+const SYNC_PRIORITY = {
+    'ADD_UE': 1,
+    'ADD_SUBJECT': 2,
+    'ADD_CHAPTER': 3,
+    'UPDATE_STATUS': 4,
+    'DELETE_CHAPTER': 5,
+    'DELETE_SUBJECT': 6,
+    'DELETE_UE': 7
+};
+
 export function useStore() {
     const isOnline = useNetwork();
 
-    // 1. Données de l'interface (chargées du cache)
     const [data, setData] = useState<AppData>(() => {
         const cached = localStorage.getItem(CACHE_KEY);
         return cached ? JSON.parse(cached) : { ues: [], subjects: [], chapters: [] };
     });
 
-    // 2. File d'attente
     const [queue, setQueue] = useState<QueueItem[]>(() => {
         const cachedQueue = localStorage.getItem(QUEUE_KEY);
         return cachedQueue ? JSON.parse(cachedQueue) : [];
     });
 
-    const [loading, setLoading] = useState(true);
+    const [isSyncing, setIsSyncing] = useState(false); // Nouvel état pour voir si ça charge
 
-    // Sauvegarde auto
     useEffect(() => {
         localStorage.setItem(CACHE_KEY, JSON.stringify(data));
         localStorage.setItem(QUEUE_KEY, JSON.stringify(queue));
     }, [data, queue]);
 
-    // Synchro
+    // Tenter une synchro automatique si le réseau revient
     useEffect(() => {
-        if (isOnline) {
+        if (isOnline && queue.length > 0 && !isSyncing) {
             processQueue();
+        }
+        if (isOnline) {
             fetchLatestData();
-        } else {
-            setLoading(false);
         }
     }, [isOnline]);
 
-    // --- MOTEUR DE SYNCHRONISATION ---
-
     const processQueue = async () => {
-        if (queue.length === 0) return;
+        if (queue.length === 0 || isSyncing) return;
+        setIsSyncing(true);
+
         const { data: { user } } = await supabase.auth.getUser();
-        if (!user) return;
+        if (!user) {
+            setIsSyncing(false);
+            return;
+        }
 
-        const newQueue = [...queue];
+        // 1. On trie la file d'attente pour respecter l'ordre (UE -> Matière -> Chapitre)
+        // On copie la file pour ne pas modifier l'état directement
+        const sortedQueue = [...queue].sort((a, b) => {
+            const priorityA = SYNC_PRIORITY[a.type] || 99;
+            const priorityB = SYNC_PRIORITY[b.type] || 99;
+            return priorityA - priorityB || a.timestamp - b.timestamp;
+        });
 
-        for (let i = 0; i < newQueue.length; i++) {
-            const item = newQueue[i];
-            let error = null;
+        const processedIds: string[] = [];
 
+        for (const item of sortedQueue) {
             try {
+                let error = null;
                 const payload = { ...item.payload, user_id: user.id };
 
                 switch (item.type) {
                     case 'ADD_UE':
-                        ({ error } = await supabase.from('ues').insert(payload));
-                        break;
-                    case 'DELETE_UE':
-                        ({ error } = await supabase.from('ues').delete().eq('id', payload.id));
+                        ({ error } = await supabase.from('ues').insert(payload).select()); // .select() aide parfois à valider l'insert
                         break;
                     case 'ADD_SUBJECT':
-                        const subjectPayload = {
+                        ({ error } = await supabase.from('subjects').insert({
                             id: payload.id,
                             name: payload.name,
-                            ue_id: payload.ueId,
+                            ue_id: payload.ueId, // Conversion camelCase -> snake_case
                             user_id: user.id
-                        };
-                        ({ error } = await supabase.from('subjects').insert(subjectPayload));
-                        break;
-                    case 'DELETE_SUBJECT':
-                        ({ error } = await supabase.from('subjects').delete().eq('id', payload.id));
+                        }));
                         break;
                     case 'ADD_CHAPTER':
-                        const chapterPayload = {
+                        ({ error } = await supabase.from('chapters').insert({
                             id: payload.id,
                             name: payload.name,
                             status: payload.status,
-                            subject_id: payload.subjectId,
+                            subject_id: payload.subjectId, // Conversion camelCase -> snake_case
                             created_at: payload.createdAt,
                             user_id: user.id
-                        };
-                        ({ error } = await supabase.from('chapters').insert(chapterPayload));
-                        break;
-                    case 'DELETE_CHAPTER':
-                        ({ error } = await supabase.from('chapters').delete().eq('id', payload.id));
+                        }));
                         break;
                     case 'UPDATE_STATUS':
                         ({ error } = await supabase.from('chapters').update({ status: payload.status }).eq('id', payload.id));
                         break;
+                    case 'DELETE_CHAPTER':
+                        ({ error } = await supabase.from('chapters').delete().eq('id', payload.id));
+                        break;
+                    case 'DELETE_SUBJECT':
+                        ({ error } = await supabase.from('subjects').delete().eq('id', payload.id));
+                        break;
+                    case 'DELETE_UE':
+                        ({ error } = await supabase.from('ues').delete().eq('id', payload.id));
+                        break;
                 }
 
-                if (!error) newQueue[i] = { ...item, id: 'PROCESSED' };
+                if (!error) {
+                    processedIds.push(item.id);
+                } else {
+                    console.error(`Erreur synchro ${item.type}:`, error);
+                    // Si c'est une erreur de "Clé étrangère" (le parent n'existe pas), on laisse dans la file
+                    // Si c'est une erreur "Dupliquée" (déjà envoyé), on considère comme traité
+                    if (error.code === '23505') processedIds.push(item.id);
+                }
+
             } catch (err) {
                 console.error("Crash sync:", err);
             }
         }
 
-        const remainingQueue = newQueue.filter(item => item.id !== 'PROCESSED');
-        setQueue(remainingQueue);
+        // On retire de la file uniquement ce qui a réussi
+        setQueue(prev => prev.filter(item => !processedIds.includes(item.id)));
 
-        if (remainingQueue.length === 0) fetchLatestData();
+        // On recharge les données fraiches après la synchro
+        await fetchLatestData();
+        setIsSyncing(false);
     };
 
     const fetchLatestData = async () => {
@@ -124,20 +149,21 @@ export function useStore() {
             ]);
 
             if (!uesRes.error && !subRes.error && !chapRes.error) {
+                // Normalisation des données venant de la DB
+                const formattedSubjects = (subRes.data || []).map((s: any) => ({
+                    ...s,
+                    ueId: s.ue_id
+                }));
+
+                const formattedChapters = (chapRes.data || []).map((c: any) => ({
+                    ...c,
+                    subjectId: c.subject_id,
+                    createdAt: c.created_at
+                }));
+
+                // Si la file est vide, on fait confiance au serveur
+                // Sinon, on garde le local pour éviter que l'interface "saute" pendant la synchro
                 if (queue.length === 0) {
-                    // CORRECTION ICI : On normalise les données (snake_case -> camelCase)
-                    // pour que l'application comprenne bien les liens
-                    const formattedSubjects = (subRes.data || []).map((s: any) => ({
-                        ...s,
-                        ueId: s.ue_id // On convertit ue_id en ueId
-                    }));
-
-                    const formattedChapters = (chapRes.data || []).map((c: any) => ({
-                        ...c,
-                        subjectId: c.subject_id, // On convertit subject_id en subjectId
-                        createdAt: c.created_at
-                    }));
-
                     setData({
                         ues: uesRes.data || [],
                         subjects: formattedSubjects,
@@ -145,8 +171,8 @@ export function useStore() {
                     });
                 }
             }
-        } finally {
-            setLoading(false);
+        } catch (e) {
+            console.error("Erreur fetch:", e);
         }
     };
 
@@ -158,57 +184,46 @@ export function useStore() {
             timestamp: Date.now()
         };
         setQueue(prev => [...prev, newItem]);
-        if (isOnline) setTimeout(() => processQueue(), 500);
+
+        // Essai de synchro rapide si en ligne
+        if (isOnline && !isSyncing) {
+            setTimeout(() => processQueue(), 500);
+        }
     };
 
-
-    // --- ACTIONS UTILISATEUR (CORRIGÉES POUR LA SUPPRESSION EN CASCADE) ---
+    // --- ACTIONS ---
 
     const addUE = (name: string, color: string) => {
         const newUE = { id: crypto.randomUUID(), name, color };
-        setData((prev) => ({ ...prev, ues: [...prev.ues, newUE] }));
+        setData(prev => ({ ...prev, ues: [...prev.ues, newUE] }));
         addToQueue('ADD_UE', newUE);
     };
 
     const deleteUE = (id: string) => {
-        setData((prev) => {
-            // 1. On identifie les matières qui vont être supprimées
-            const subjectIdsToDelete = prev.subjects
-                .filter(s => s.ueId === id || (s as any).ue_id === id)
-                .map(s => s.id);
-
-            return {
-                ...prev,
-                // Supprimer l'UE
-                ues: prev.ues.filter((ue) => ue.id !== id),
-                // Supprimer les matières de l'UE
-                subjects: prev.subjects.filter((s) => s.ueId !== id && (s as any).ue_id !== id),
-                // Supprimer les chapitres liés aux matières supprimées
-                chapters: prev.chapters.filter((c) => {
-                    const sId = c.subjectId || (c as any).subject_id;
-                    return !subjectIdsToDelete.includes(sId);
-                }),
-            };
-        });
+        // Optimistic update
+        setData(prev => ({
+            ...prev,
+            ues: prev.ues.filter(u => u.id !== id),
+            subjects: prev.subjects.filter(s => s.ueId !== id && (s as any).ue_id !== id),
+            chapters: prev.chapters.filter(c => {
+                const s = prev.subjects.find(sub => sub.id === (c.subjectId || (c as any).subject_id));
+                return s && s.ueId !== id && (s as any).ue_id !== id;
+            })
+        }));
         addToQueue('DELETE_UE', { id });
     };
 
     const addSubject = (name: string, ueId: string) => {
-        const newSubject: Subject = { id: crypto.randomUUID(), name, ueId };
-        setData((prev) => ({ ...prev, subjects: [...prev.subjects, newSubject] }));
+        const newSubject = { id: crypto.randomUUID(), name, ueId };
+        setData(prev => ({ ...prev, subjects: [...prev.subjects, newSubject] }));
         addToQueue('ADD_SUBJECT', newSubject);
     };
 
     const deleteSubject = (id: string) => {
-        setData((prev) => ({
+        setData(prev => ({
             ...prev,
-            // Supprimer la matière
-            subjects: prev.subjects.filter((s) => s.id !== id),
-            // Supprimer les chapitres de la matière
-            chapters: prev.chapters.filter((c) => {
-                const sId = c.subjectId || (c as any).subject_id;
-                return sId !== id;
-            }),
+            subjects: prev.subjects.filter(s => s.id !== id),
+            chapters: prev.chapters.filter(c => (c.subjectId || (c as any).subject_id) !== id)
         }));
         addToQueue('DELETE_SUBJECT', { id });
     };
@@ -221,35 +236,34 @@ export function useStore() {
             subjectId,
             createdAt: Date.now(),
         };
-        setData((prev) => ({ ...prev, chapters: [...prev.chapters, newChapter] }));
+        setData(prev => ({ ...prev, chapters: [...prev.chapters, newChapter] }));
         addToQueue('ADD_CHAPTER', newChapter);
     };
 
     const updateChapterStatus = (id: string, status: Status) => {
-        setData((prev) => ({
+        setData(prev => ({
             ...prev,
-            chapters: prev.chapters.map((c) => c.id === id ? { ...c, status } : c),
+            chapters: prev.chapters.map(c => c.id === id ? { ...c, status } : c)
         }));
         addToQueue('UPDATE_STATUS', { id, status });
     };
 
     const deleteChapter = (id: string) => {
-        setData((prev) => ({
+        setData(prev => ({
             ...prev,
-            chapters: prev.chapters.filter((c) => c.id !== id),
+            chapters: prev.chapters.filter(c => c.id !== id)
         }));
         addToQueue('DELETE_CHAPTER', { id });
     };
 
+    // On expose la fonction de synchro manuelle (forceSync)
     return {
         data,
-        loading,
-        addUE,
-        deleteUE,
-        addSubject,
-        deleteSubject,
-        addChapter,
-        updateChapterStatus,
-        deleteChapter,
+        queueSize: queue.length, // Pour afficher le nombre d'éléments en attente
+        isSyncing,
+        forceSync: processQueue, // Fonction pour le bouton
+        addUE, deleteUE,
+        addSubject, deleteSubject,
+        addChapter, updateChapterStatus, deleteChapter,
     };
 }
