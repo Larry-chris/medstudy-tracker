@@ -13,7 +13,6 @@ interface QueueItem {
     timestamp: number;
 }
 
-// Ordre de priorité pour la synchronisation (Parents avant Enfants)
 const SYNC_PRIORITY = {
     'ADD_UE': 1,
     'ADD_SUBJECT': 2,
@@ -37,14 +36,13 @@ export function useStore() {
         return cachedQueue ? JSON.parse(cachedQueue) : [];
     });
 
-    const [isSyncing, setIsSyncing] = useState(false); // Nouvel état pour voir si ça charge
+    const [isSyncing, setIsSyncing] = useState(false);
 
     useEffect(() => {
         localStorage.setItem(CACHE_KEY, JSON.stringify(data));
         localStorage.setItem(QUEUE_KEY, JSON.stringify(queue));
     }, [data, queue]);
 
-    // Tenter une synchro automatique si le réseau revient
     useEffect(() => {
         if (isOnline && queue.length > 0 && !isSyncing) {
             processQueue();
@@ -64,8 +62,6 @@ export function useStore() {
             return;
         }
 
-        // 1. On trie la file d'attente pour respecter l'ordre (UE -> Matière -> Chapitre)
-        // On copie la file pour ne pas modifier l'état directement
         const sortedQueue = [...queue].sort((a, b) => {
             const priorityA = SYNC_PRIORITY[a.type] || 99;
             const priorityB = SYNC_PRIORITY[b.type] || 99;
@@ -81,13 +77,13 @@ export function useStore() {
 
                 switch (item.type) {
                     case 'ADD_UE':
-                        ({ error } = await supabase.from('ues').insert(payload).select()); // .select() aide parfois à valider l'insert
+                        ({ error } = await supabase.from('ues').insert(payload));
                         break;
                     case 'ADD_SUBJECT':
                         ({ error } = await supabase.from('subjects').insert({
                             id: payload.id,
                             name: payload.name,
-                            ue_id: payload.ueId, // Conversion camelCase -> snake_case
+                            ue_id: payload.ueId,
                             user_id: user.id
                         }));
                         break;
@@ -96,7 +92,7 @@ export function useStore() {
                             id: payload.id,
                             name: payload.name,
                             status: payload.status,
-                            subject_id: payload.subjectId, // Conversion camelCase -> snake_case
+                            subject_id: payload.subjectId,
                             created_at: payload.createdAt,
                             user_id: user.id
                         }));
@@ -115,13 +111,16 @@ export function useStore() {
                         break;
                 }
 
+                // NOUVELLE LOGIQUE ANTI-BLOCAGE
                 if (!error) {
-                    processedIds.push(item.id);
+                    processedIds.push(item.id); // Succès = on l'enlève de la file
                 } else {
                     console.error(`Erreur synchro ${item.type}:`, error);
-                    // Si c'est une erreur de "Clé étrangère" (le parent n'existe pas), on laisse dans la file
-                    // Si c'est une erreur "Dupliquée" (déjà envoyé), on considère comme traité
-                    if (error.code === '23505') processedIds.push(item.id);
+                    // Si l'erreur provient de Supabase (ex: doublon ou conflit avec une matière supprimée)
+                    // On supprime l'action de la file car elle ne marchera JAMAIS.
+                    if (error.code) {
+                        processedIds.push(item.id);
+                    }
                 }
 
             } catch (err) {
@@ -129,10 +128,7 @@ export function useStore() {
             }
         }
 
-        // On retire de la file uniquement ce qui a réussi
         setQueue(prev => prev.filter(item => !processedIds.includes(item.id)));
-
-        // On recharge les données fraiches après la synchro
         await fetchLatestData();
         setIsSyncing(false);
     };
@@ -149,7 +145,6 @@ export function useStore() {
             ]);
 
             if (!uesRes.error && !subRes.error && !chapRes.error) {
-                // Normalisation des données venant de la DB
                 const formattedSubjects = (subRes.data || []).map((s: any) => ({
                     ...s,
                     ueId: s.ue_id
@@ -161,8 +156,6 @@ export function useStore() {
                     createdAt: c.created_at
                 }));
 
-                // Si la file est vide, on fait confiance au serveur
-                // Sinon, on garde le local pour éviter que l'interface "saute" pendant la synchro
                 if (queue.length === 0) {
                     setData({
                         ues: uesRes.data || [],
@@ -184,8 +177,6 @@ export function useStore() {
             timestamp: Date.now()
         };
         setQueue(prev => [...prev, newItem]);
-
-        // Essai de synchro rapide si en ligne
         if (isOnline && !isSyncing) {
             setTimeout(() => processQueue(), 500);
         }
@@ -200,7 +191,6 @@ export function useStore() {
     };
 
     const deleteUE = (id: string) => {
-        // Optimistic update
         setData(prev => ({
             ...prev,
             ues: prev.ues.filter(u => u.id !== id),
@@ -214,7 +204,7 @@ export function useStore() {
     };
 
     const addSubject = (name: string, ueId: string) => {
-        const newSubject = { id: crypto.randomUUID(), name, ueId };
+        const newSubject: any = { id: crypto.randomUUID(), name, ueId };
         setData(prev => ({ ...prev, subjects: [...prev.subjects, newSubject] }));
         addToQueue('ADD_SUBJECT', newSubject);
     };
@@ -256,12 +246,11 @@ export function useStore() {
         addToQueue('DELETE_CHAPTER', { id });
     };
 
-    // On expose la fonction de synchro manuelle (forceSync)
     return {
         data,
-        queueSize: queue.length, // Pour afficher le nombre d'éléments en attente
+        queueSize: queue.length,
         isSyncing,
-        forceSync: processQueue, // Fonction pour le bouton
+        forceSync: processQueue,
         addUE, deleteUE,
         addSubject, deleteSubject,
         addChapter, updateChapterStatus, deleteChapter,

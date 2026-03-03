@@ -70,7 +70,12 @@ export default function Dashboard() {
         e.preventDefault();
         if (newChapterName.trim() && selectedSubjectId) { addChapter(newChapterName, selectedSubjectId); setNewChapterName(''); setIsAddingChapter(false); }
     };
-    const handleLogout = async () => { await supabase.auth.signOut(); };
+    const handleLogout = async () => {
+        localStorage.removeItem('medstudy_offline_cache');
+        localStorage.removeItem('medstudy_sync_queue');
+        await supabase.auth.signOut();
+        window.location.reload(); // Force le rafraîchissement
+    };
 
     // Filtrage
     const currentSubjects = data.subjects.filter((s) => (s.ueId || (s as any).ue_id) === selectedUEId);
