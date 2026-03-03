@@ -6,11 +6,10 @@ import { useNetwork } from './useNetwork';
 const CACHE_KEY = 'medstudy_offline_cache';
 const QUEUE_KEY = 'medstudy_sync_queue';
 
-// Structure d'une action en attente
 interface QueueItem {
-    id: string; // ID unique de l'action
+    id: string;
     type: 'ADD_UE' | 'DELETE_UE' | 'ADD_SUBJECT' | 'DELETE_SUBJECT' | 'ADD_CHAPTER' | 'DELETE_CHAPTER' | 'UPDATE_STATUS';
-    payload: any; // Les données à envoyer (ex: nom, id, couleur...)
+    payload: any;
     timestamp: number;
 }
 
@@ -23,7 +22,7 @@ export function useStore() {
         return cached ? JSON.parse(cached) : { ues: [], subjects: [], chapters: [] };
     });
 
-    // 2. File d'attente des actions hors-ligne
+    // 2. File d'attente
     const [queue, setQueue] = useState<QueueItem[]>(() => {
         const cachedQueue = localStorage.getItem(QUEUE_KEY);
         return cachedQueue ? JSON.parse(cachedQueue) : [];
@@ -31,13 +30,13 @@ export function useStore() {
 
     const [loading, setLoading] = useState(true);
 
-    // Sauvegarde automatique du cache et de la queue
+    // Sauvegarde auto
     useEffect(() => {
         localStorage.setItem(CACHE_KEY, JSON.stringify(data));
         localStorage.setItem(QUEUE_KEY, JSON.stringify(queue));
     }, [data, queue]);
 
-    // Synchronisation au démarrage et quand le réseau revient
+    // Synchro
     useEffect(() => {
         if (isOnline) {
             processQueue();
@@ -51,21 +50,16 @@ export function useStore() {
 
     const processQueue = async () => {
         if (queue.length === 0) return;
-
-        console.log(`Synchronisation de ${queue.length} actions en attente...`);
         const { data: { user } } = await supabase.auth.getUser();
-        if (!user) return; // Pas connecté, on attend
+        if (!user) return;
 
         const newQueue = [...queue];
 
-        // On traite les actions une par une
-        // Note: On utilise une boucle for classique pour attendre chaque requête
         for (let i = 0; i < newQueue.length; i++) {
             const item = newQueue[i];
             let error = null;
 
             try {
-                // Injection de l'ID utilisateur si manquant
                 const payload = { ...item.payload, user_id: user.id };
 
                 switch (item.type) {
@@ -76,11 +70,10 @@ export function useStore() {
                         ({ error } = await supabase.from('ues').delete().eq('id', payload.id));
                         break;
                     case 'ADD_SUBJECT':
-                        // Adaptation nom colonne frontend/backend
                         const subjectPayload = {
                             id: payload.id,
                             name: payload.name,
-                            ue_id: payload.ueId, // Attention à la casse
+                            ue_id: payload.ueId,
                             user_id: user.id
                         };
                         ({ error } = await supabase.from('subjects').insert(subjectPayload));
@@ -107,28 +100,16 @@ export function useStore() {
                         break;
                 }
 
-                if (!error) {
-                    // Succès : on marque l'élément comme traité (on le retirera après la boucle)
-                    newQueue[i] = { ...item, id: 'PROCESSED' };
-                } else {
-                    console.error("Erreur sync item:", item.type, error);
-                    // Si erreur critique (doublon, etc), on pourrait décider de supprimer l'item
-                    // Pour l'instant on le garde pour réessayer plus tard
-                }
-
+                if (!error) newQueue[i] = { ...item, id: 'PROCESSED' };
             } catch (err) {
                 console.error("Crash sync:", err);
             }
         }
 
-        // On garde seulement ce qui n'a pas été traité
         const remainingQueue = newQueue.filter(item => item.id !== 'PROCESSED');
         setQueue(remainingQueue);
 
-        // Une fois la sync finie, on rafraîchit les données pour être sûr
-        if (remainingQueue.length === 0) {
-            fetchLatestData();
-        }
+        if (remainingQueue.length === 0) fetchLatestData();
     };
 
     const fetchLatestData = async () => {
@@ -143,13 +124,24 @@ export function useStore() {
             ]);
 
             if (!uesRes.error && !subRes.error && !chapRes.error) {
-                // On fusionne intelligemment : on prend le serveur, mais on garde nos modifs locales récentes si besoin
-                // Ici version simple : le serveur a raison (sauf si queue non vide)
                 if (queue.length === 0) {
+                    // CORRECTION ICI : On normalise les données (snake_case -> camelCase)
+                    // pour que l'application comprenne bien les liens
+                    const formattedSubjects = (subRes.data || []).map((s: any) => ({
+                        ...s,
+                        ueId: s.ue_id // On convertit ue_id en ueId
+                    }));
+
+                    const formattedChapters = (chapRes.data || []).map((c: any) => ({
+                        ...c,
+                        subjectId: c.subject_id, // On convertit subject_id en subjectId
+                        createdAt: c.created_at
+                    }));
+
                     setData({
                         ues: uesRes.data || [],
-                        subjects: subRes.data || [],
-                        chapters: chapRes.data || [],
+                        subjects: formattedSubjects,
+                        chapters: formattedChapters,
                     });
                 }
             }
@@ -158,7 +150,6 @@ export function useStore() {
         }
     };
 
-    // Helper pour ajouter à la file
     const addToQueue = (type: QueueItem['type'], payload: any) => {
         const newItem: QueueItem = {
             id: crypto.randomUUID(),
@@ -167,36 +158,38 @@ export function useStore() {
             timestamp: Date.now()
         };
         setQueue(prev => [...prev, newItem]);
-
-        // Si on est en ligne, on essaie de synchroniser tout de suite (sans attendre)
-        if (isOnline) {
-            // Petit délai pour laisser le state se mettre à jour
-            setTimeout(() => processQueue(), 500);
-        }
+        if (isOnline) setTimeout(() => processQueue(), 500);
     };
 
 
-    // --- ACTIONS UTILISATEUR (UI Optimiste) ---
-    // Ces fonctions mettent à jour l'écran TOUT DE SUITE et ajoutent à la file d'attente
+    // --- ACTIONS UTILISATEUR (CORRIGÉES POUR LA SUPPRESSION EN CASCADE) ---
 
     const addUE = (name: string, color: string) => {
         const newUE = { id: crypto.randomUUID(), name, color };
-        // 1. Mise à jour immédiate de l'écran
         setData((prev) => ({ ...prev, ues: [...prev.ues, newUE] }));
-        // 2. Ajout à la file d'attente
         addToQueue('ADD_UE', newUE);
     };
 
     const deleteUE = (id: string) => {
-        setData((prev) => ({
-            ...prev,
-            ues: prev.ues.filter((ue) => ue.id !== id),
-            subjects: prev.subjects.filter((s) => s.ueId !== id),
-            chapters: prev.chapters.filter((c) => {
-                const subject = prev.subjects.find((s) => s.id === c.subjectId);
-                return subject && subject.ueId !== id;
-            }),
-        }));
+        setData((prev) => {
+            // 1. On identifie les matières qui vont être supprimées
+            const subjectIdsToDelete = prev.subjects
+                .filter(s => s.ueId === id || (s as any).ue_id === id)
+                .map(s => s.id);
+
+            return {
+                ...prev,
+                // Supprimer l'UE
+                ues: prev.ues.filter((ue) => ue.id !== id),
+                // Supprimer les matières de l'UE
+                subjects: prev.subjects.filter((s) => s.ueId !== id && (s as any).ue_id !== id),
+                // Supprimer les chapitres liés aux matières supprimées
+                chapters: prev.chapters.filter((c) => {
+                    const sId = c.subjectId || (c as any).subject_id;
+                    return !subjectIdsToDelete.includes(sId);
+                }),
+            };
+        });
         addToQueue('DELETE_UE', { id });
     };
 
@@ -209,8 +202,13 @@ export function useStore() {
     const deleteSubject = (id: string) => {
         setData((prev) => ({
             ...prev,
+            // Supprimer la matière
             subjects: prev.subjects.filter((s) => s.id !== id),
-            chapters: prev.chapters.filter((c) => c.subjectId !== id),
+            // Supprimer les chapitres de la matière
+            chapters: prev.chapters.filter((c) => {
+                const sId = c.subjectId || (c as any).subject_id;
+                return sId !== id;
+            }),
         }));
         addToQueue('DELETE_SUBJECT', { id });
     };
